@@ -1028,6 +1028,59 @@ func TestCopyAndPasteKeys(t *testing.T) {
 	}
 }
 
+func TestRightClickCopyPastePriority(t *testing.T) {
+	loadLib(t)
+	for _, tc := range []struct {
+		name     string
+		action   RightClickAction
+		priority bool
+		wantCopy bool
+		wantIn   string
+	}{
+		{"disabled", RightClickCopyOrPaste, false, false, "\x1b[<2;2;1M\x1b[<2;2;1m"},
+		{"copy or paste", RightClickCopyOrPaste, true, true, "some text"},
+		{"copy", RightClickCopy, true, true, ""},
+		{"paste", RightClickPaste, true, false, "clipboard"},
+		{"menu", RightClickContextMenu, true, false, "\x1b[<2;2;1M\x1b[<2;2;1m"},
+		{"ignore", RightClickIgnore, true, false, "\x1b[<2;2;1M\x1b[<2;2;1m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newPipe()
+			term, err := New(Options{Conn: conn, RightClick: tc.action, RightClickCopyPastePriority: tc.priority})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer term.Close()
+			term.Feed([]byte("some text\x1b[?1002h\x1b[?1006h"))
+			tt := newTester(func() { show(term) }, 400, 200)
+			tt.SetClipboard("clipboard")
+			x, y := cellCenter(term, 1, 0)
+			if tc.wantCopy {
+				tt.Command("selectAll")
+				tt.RightClickAt(x, y)
+				if got := tt.Clipboard(); got != "some text" {
+					t.Errorf("right click with a selection copied %q", got)
+				}
+				if got := conn.take(term); got != "" {
+					t.Errorf("right click with a selection sent %q", got)
+				}
+			}
+			tt.RightClickAt(x, y)
+			if got := conn.take(term); got != tc.wantIn {
+				t.Errorf("right click without a selection sent %q, want %q", got, tc.wantIn)
+			}
+			if menu := tt.Menu(); menu != nil {
+				t.Errorf("right click showed the menu %q", menu)
+			}
+			tt.Press(x, y)
+			tt.Release(x, y)
+			if got, want := conn.take(term), "\x1b[<0;2;1M\x1b[<0;2;1m"; got != want {
+				t.Errorf("left click sent %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // TestUnboundKeys: keys bound to ActionNone reach the program, as do
 // Control-C and -V outside Windows, and a secondary click shows the menu.
 func TestUnboundKeys(t *testing.T) {
@@ -1848,15 +1901,15 @@ func TestLinkHoverHintWithoutCommand(t *testing.T) {
 	defer term.Close()
 	term.SetLinkHoverHint(true)
 	term.Feed([]byte("see https://x.org/a\r\n"))
-	tt := ui.NewTester(func(c *ui.Context) { View(c, term).Fill().AutoFocus() }, 400, 200)
+	tt := newTester(func() { show(term) }, 400, 200)
 	tt.Frame()
 	plain := slices.Clone(tt.Image().Pix)
 	x, y := cellCenter(term, 8, 0)
 	tt.Move(x, y)
-	if _, _, at := term.HoveredLink(); !at.Contains(x, y) {
+	if _, _, at := term.HoveredLink(); !at.Contains(pt(x, y)) {
 		t.Errorf("HoveredLink %+v on hover alone, want the URL", at)
 	}
-	if tt.Cursor() != ui.CursorPointer {
+	if tt.Cursor() != style.CursorPointer {
 		t.Error("hovering a link did not show a hand")
 	}
 	if bytes.Equal(plain, tt.Image().Pix) {

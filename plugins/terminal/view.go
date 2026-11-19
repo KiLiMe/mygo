@@ -1054,6 +1054,15 @@ func (v *view) menu(m *ui.Menu) {
 		tracking = t.term.MouseTracking() && v.c.Modifiers()&ui.Shift == 0
 	}
 	t.mu.Unlock()
+	if t.opts.RightClickCopyPastePriority {
+		switch a := t.opts.RightClick; a {
+		case RightClickCopy, RightClickCopyOrPaste, RightClickPaste:
+			// pointerEvent kept the click from the program; here it copies,
+			// pastes, or both, before any menu the program's tracking asked for.
+			v.rightClicked(a)
+			return
+		}
+	}
 	if tracking {
 		// The press and its release are the program's.
 		x, y := v.pointer[0], v.pointer[1]
@@ -1782,6 +1791,17 @@ func (v *view) pointerEvent(ev ptrEvent) bool {
 	if link != "" && ev.kind == ui.PointerPress && ev.button == 0 {
 		v.opening, v.openingPath, v.linkPress = link, path, true
 		return true
+	}
+	if t.opts.RightClickCopyPastePriority && ev.button == 1 {
+		switch t.opts.RightClick {
+		case RightClickCopyOrPaste, RightClickCopy, RightClickPaste:
+			// Keep both ends of the click local so the program never gets
+			// a release without a press, even during another button's drag.
+			switch ev.kind {
+			case ui.PointerPress, ui.PointerRelease:
+				return true
+			}
+		}
 	}
 	tracking := t.term.MouseTracking() && ev.mods&ui.Shift == 0
 	if tracking && !v.selecting || v.reporting {
