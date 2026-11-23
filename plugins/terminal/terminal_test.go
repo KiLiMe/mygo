@@ -239,7 +239,7 @@ func TestScrollback(t *testing.T) {
 // scrollback along: by the thumb, or from where the track is pressed.
 func TestScrollbarDrag(t *testing.T) {
 	loadLib(t)
-	term, err := New(Options{Conn: newPipe()})
+	term, err := New(Options{Conn: newPipe(), PointerText: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2015,7 +2015,7 @@ func TestClickOpensLinksWithoutCommand(t *testing.T) {
 func TestCommandClickLinkWithoutOpenLink(t *testing.T) {
 	loadLib(t)
 	conn := newPipe()
-	term, err := New(Options{Conn: conn})
+	term, err := New(Options{Conn: conn, PointerText: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3111,38 +3111,53 @@ func TestPadding(t *testing.T) {
 	}
 }
 
-// The pointer is Ghostty's: the I-beam, the arrow while a program takes
-// the mouse (the I-beam with Shift, which selects then), and the shape a
-// program asks for with OSC 22 until the mouse mode changes again.
+// The pointer: the arrow over a shell, as Windows Terminal shows it, or the
+// I-beam with Options.PointerText, as Ghostty shows it; the arrow while a
+// program takes the mouse (the I-beam with Shift, which selects then); and
+// the shape a program asks for with OSC 22 until the mouse mode changes
+// again. OSC 22's text, and the reset that returns to it, are the I-beam
+// either way: the shape a program that has written to a terminal never
+// asked for is vt's text one.
 func TestPointerShape(t *testing.T) {
 	loadLib(t)
-	term, err := New(Options{Conn: newPipe()})
-	if err != nil {
-		t.Fatal(err)
+	for _, c := range []struct {
+		name string
+		opts Options
+		rest style.CursorShape
+	}{
+		{"arrow", Options{}, style.CursorDefault},
+		{"I-beam", Options{PointerText: true}, style.CursorText},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			term, err := New(Options{Conn: newPipe(), PointerText: c.opts.PointerText})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer term.Close()
+			term.Feed([]byte("hello"))
+			tt := newTester(func() { show(term) }, 400, 200)
+			tt.Frame()
+			tt.Move(cellCenter(term, 1, 0))
+			step := func(feed string, mods ui.Modifiers, want style.CursorShape, why string) {
+				t.Helper()
+				term.Feed([]byte(feed))
+				tt.HoldModifiers(mods)
+				tt.Frame()
+				if got := tt.Cursor(); got != want {
+					t.Errorf("%s: the pointer is %v, want %v", why, got, want)
+				}
+			}
+			step("", 0, c.rest, "a shell")
+			step("\x1b[?1000h\x1b[?1006h", 0, style.CursorDefault, "a program taking the mouse")
+			step("", ui.Shift, style.CursorText, "Shift over a program taking the mouse")
+			step("", 0, style.CursorDefault, "Shift let go of")
+			step("\x1b]22;pointer\x07", 0, style.CursorPointer, "OSC 22 pointer")
+			step("\x1b]22;col-resize\x07", 0, style.CursorResizeColumn, "OSC 22 col-resize")
+			step("\x1b[?1000l\x1b[?1006l", 0, c.rest, "the mouse given back")
+			step("\x1b]22;crosshair\x07", 0, style.CursorCrosshair, "OSC 22 without the mouse")
+			step("\x1b]22;\x07", 0, style.CursorText, "OSC 22 reset, to the I-beam")
+		})
 	}
-	defer term.Close()
-	term.Feed([]byte("hello"))
-	tt := newTester(func() { show(term) }, 400, 200)
-	tt.Frame()
-	tt.Move(cellCenter(term, 1, 0))
-	step := func(feed string, mods ui.Modifiers, want style.CursorShape, why string) {
-		t.Helper()
-		term.Feed([]byte(feed))
-		tt.HoldModifiers(mods)
-		tt.Frame()
-		if c := tt.Cursor(); c != want {
-			t.Errorf("%s: the pointer is %v, want %v", why, c, want)
-		}
-	}
-	step("", 0, style.CursorText, "a shell")
-	step("\x1b[?1000h\x1b[?1006h", 0, style.CursorDefault, "a program taking the mouse")
-	step("", ui.Shift, style.CursorText, "Shift over a program taking the mouse")
-	step("", 0, style.CursorDefault, "Shift let go of")
-	step("\x1b]22;pointer\x07", 0, style.CursorPointer, "OSC 22 pointer")
-	step("\x1b]22;col-resize\x07", 0, style.CursorResizeColumn, "OSC 22 col-resize")
-	step("\x1b[?1000l\x1b[?1006l", 0, style.CursorText, "the mouse given back")
-	step("\x1b]22;crosshair\x07", 0, style.CursorCrosshair, "OSC 22 without the mouse")
-	step("\x1b]22;\x07", 0, style.CursorText, "OSC 22 reset, to the I-beam")
 }
 
 // sizedPipe is a pipe told the size, as a server's connection is.
