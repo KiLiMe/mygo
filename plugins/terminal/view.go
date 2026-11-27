@@ -332,6 +332,11 @@ type view struct {
 	pending      *pendingKey
 	preedit      string
 	preeditCaret int
+	// busy tells that the view reads the clipboard, whose GTK waits run
+	// a nested main loop: the input that comes meanwhile lands in
+	// deferred, and goes in after the paste the read is for.
+	busy     bool
+	deferred []func()
 
 	focused    bool
 	blinkStart time.Time
@@ -1134,12 +1139,20 @@ func (v *view) menuItem(m *ui.Menu, label string, a Action) *ui.MenuItem {
 // InsertText sends text typed or committed by an input method
 // (ui.TextClient).
 func (v *view) InsertText(s string, replace bool, from, to int) {
+	if v.duringRead(func() { v.InsertText(s, replace, from, to) }) {
+		return
+	}
+	defer v.takeQueued()
 	v.typed(s)
 	v.invalidate()
 }
 
 // Compose shows what an input method composes over the cursor.
 func (v *view) Compose(s string, caret int, replace bool, from, to int) {
+	if v.duringRead(func() { v.Compose(s, caret, replace, from, to) }) {
+		return
+	}
+	defer v.takeQueued()
 	if p := v.pending; p != nil && p.sent {
 		// A dead key's, as ´ of Option-E, after a key sent as Alt.
 		return
@@ -1204,6 +1217,10 @@ func (v *view) PointerCursor(x, y float32) style.CursorShape {
 // Command does what the Edit menu's copy, paste and select all ask
 // (ui.TextClient).
 func (v *view) Command(name string, run bool) bool {
+	if v.duringRead(func() { v.Command(name, run) }) {
+		return true
+	}
+	defer v.takeQueued()
 	switch name {
 	case "copy":
 		return v.copyCommand(run)
@@ -1246,6 +1263,10 @@ func (v *view) copyCommand(run bool) bool {
 
 // input handles the pointer over the view.
 func (v *view) input(ev ptrEvent) {
+	if v.duringRead(func() { v.input(ev) }) {
+		return
+	}
+	defer v.takeQueued()
 	v.pointerEvent(ev)
 	if link := v.opening; link != "" {
 		v.opening = ""
@@ -1270,6 +1291,10 @@ var goos = runtime.GOOS
 // that types text waits for its text, which the input method sends; it
 // reports that it did not take the key, so that the system types it.
 func (v *view) keyDown(ev ui.KeyEvent) bool {
+	if v.duringRead(func() { v.keyDown(ev) }) {
+		return true
+	}
+	defer v.takeQueued()
 	defer v.invalidate()
 	if ev.Key == ui.KeyUnknown {
 		return false // a modifier on its own, or a key of no name
@@ -1431,6 +1456,10 @@ func (v *view) clearScreen() bool {
 // KeyReleased reports a key let go of to the program, or sends a key
 // that typed no text (ui.TextClient).
 func (v *view) KeyReleased(ev ui.KeyEvent) bool {
+	if v.duringRead(func() { v.KeyReleased(ev) }) {
+		return true
+	}
+	defer v.takeQueued()
 	if ev.Key == ui.KeyUnknown {
 		return false
 	}
@@ -1715,17 +1744,33 @@ func (v *view) copied(text string, by CopySource) {
 // read: it reads what was read here.
 func (v *view) paste() bool {
 	t := v.t
-	held := v.c.Clipboard().Formats()
+	held, d := v.readPaste(t)
 	if len(held) == 0 {
 		return false
 	}
-	var d transfer.Data
+	if t.opts.OnPaste != nil && t.opts.OnPaste(d) {
+		return true
+	}
+	t.pasteData(d, held)
+	return true
+}
+
+// readPaste reads the clipboard for paste. The waits run a nested main
+// loop on Linux, which delivers the input that comes meanwhile to this
+// view before they return: that input waits in v.deferred, or the paste's
+// own key would overwrite the pending key of a key pressed after it, and
+// the text and release of that key would go lost.
+func (v *view) readPaste(t *Terminal) (held []transfer.Format, d transfer.Data) {
+	v.busy = true
+	// The read is over here; the input it queued waits for the paste.
+	defer func() { v.busy = false }()
+	held = v.c.Clipboard().Formats()
+	if len(held) == 0 {
+		return
+	}
 	switch {
 	case t.opts.OnPaste != nil:
 		d = v.c.Clipboard().Data()
-		if t.opts.OnPaste(d) {
-			return true
-		}
 	case t.readsClipboard():
 		var formats []transfer.Format
 		for _, f := range held {
@@ -1737,8 +1782,28 @@ func (v *view) paste() bool {
 	default:
 		d = v.c.Clipboard().Data(transfer.Text)
 	}
-	t.pasteData(d, held)
+	return held, d
+}
+
+// duringRead queues fn while the view reads the clipboard, and reports
+// whether it queued it: GTK's clipboard waits run a nested main loop, which
+// delivers the input that comes meanwhile before they return.
+func (v *view) duringRead(fn func()) bool {
+	if !v.busy {
+		return false
+	}
+	v.deferred = append(v.deferred, fn)
 	return true
+}
+
+// takeQueued takes the input that came while the clipboard was read, in
+// the order it came.
+func (v *view) takeQueued() {
+	for len(v.deferred) > 0 {
+		next := v.deferred[0]
+		v.deferred = v.deferred[1:]
+		next()
+	}
 }
 
 // clearSelection lets go of the selection.
@@ -2260,6 +2325,10 @@ func wheelRows(dy float32, goos string) float32 {
 
 // scroll scrolls the scrollback, or reports the wheel to the program.
 func (v *view) scroll(ev ui.ScrollEvent) bool {
+	if v.duringRead(func() { v.scroll(ev) }) {
+		return true
+	}
+	defer v.takeQueued()
 	defer v.invalidate()
 	t := v.t
 	if v.cellH == 0 {
