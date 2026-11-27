@@ -332,11 +332,14 @@ type view struct {
 	pending      *pendingKey
 	preedit      string
 	preeditCaret int
-	// busy tells that the view reads the clipboard, whose GTK waits run
-	// a nested main loop: the input that comes meanwhile lands in
-	// deferred, and goes in after the paste the read is for.
+	// busy tells that the view waits on the clipboard, whose reads run a
+	// nested main loop: the input that comes meanwhile waits in deferred,
+	// and goes in after the paste the read is for.
 	busy     bool
 	deferred []func()
+	// replaying tells that the queued input goes in: the input queues no
+	// more of its own, and asks for a replay that is already running.
+	replaying bool
 
 	focused    bool
 	blinkStart time.Time
@@ -841,14 +844,12 @@ type pendingKey struct {
 	unshifted rune
 	mods      ui.Modifiers
 	repeat    bool
-	// taken: Options.OnKey or a keybind took the key, whose text and
-	// release are dropped.
-	taken bool
-	// types: the key types text, so the text the binding took too; a key
-	// that types none, Insert or F5, has none to drop, and the text that
-	// comes next is the next key's when the release never answers — an
-	// input method takes it on Linux.
-	types bool
+	// taken: Options.OnKey or a keybind took the key, whose release is
+	// dropped. types says whether it took the text too, which only a key
+	// that types text has: the text after a key that types none, Insert or
+	// F5, is the next key's: its press comes as text alone on Linux,
+	// where an input method takes it.
+	taken, types bool
 	// sent: the key went as Alt (Option as Alt on macOS), and the text
 	// macOS still types or composes for it is dropped; its release goes
 	// as any key's.
@@ -1287,6 +1288,13 @@ func (v *view) input(ev ptrEvent) {
 // goos is the system whose keys keyDown reads; tests read macOS's.
 var goos = runtime.GOOS
 
+// takeKey records that Options.OnKey or a keybind took the key: its
+// release, and the text it types, are the taker's.
+func (v *view) takeKey(key ui.Key) {
+	k, _ := vtKey(key)
+	v.pending = &pendingKey{key: k, taken: true, types: typesText(key)}
+}
+
 // keyDown sends a key to the program, or does what it is bound to. A key
 // that types text waits for its text, which the input method sends; it
 // reports that it did not take the key, so that the system types it.
@@ -1301,8 +1309,7 @@ func (v *view) keyDown(ev ui.KeyEvent) bool {
 	}
 	t := v.t
 	if on := t.opts.OnKey; on != nil && on(ev.Mods, ev.Key) {
-		k, _ := vtKey(ev.Key)
-		v.pending = &pendingKey{key: k, taken: true, types: typesText(ev.Key)}
+		v.takeKey(ev.Key)
 		return true
 	}
 	mac := goos == "darwin"
@@ -1310,9 +1317,7 @@ func (v *view) keyDown(ev ui.KeyEvent) bool {
 	left := false
 	if b, ok := t.binding(mods, key); ok {
 		if v.perform(b.Action, b.Performable) || !b.Performable {
-			// Its text and release are the binding's too.
-			k, _ := vtKey(key)
-			v.pending = &pendingKey{key: k, taken: true, types: typesText(key)}
+			v.takeKey(key)
 			return true
 		}
 		// A performable binding that did nothing: the key goes to the
@@ -1503,17 +1508,13 @@ func (v *view) typed(text string) {
 	v.preedit = ""
 	p := v.pending
 	v.pending = nil
-	if p != nil {
-		switch {
-		case p.sent:
-			return // the text of a key sent as Alt
-		case p.taken && p.types:
-			return // the text of a key OnKey or a keybind took
-		case p.taken:
-			// The key types no text, so the binding took none: this is
-			// the next key's, whose press came as text alone.
-			p = nil
-		}
+	if p != nil && (p.sent || p.taken && p.types) {
+		return // the text of a key sent as Alt, or one a binding took
+	}
+	if p != nil && p.taken {
+		// The key types no text, so the binding took none: this is the
+		// next key's, whose press came as text alone.
+		p = nil
 	}
 	if p == nil {
 		// Text without a key: of an input method, or every key typing
@@ -1744,7 +1745,7 @@ func (v *view) copied(text string, by CopySource) {
 // read: it reads what was read here.
 func (v *view) paste() bool {
 	t := v.t
-	held, d := v.readPaste(t)
+	held, d := v.readClipboard(t)
 	if len(held) == 0 {
 		return false
 	}
@@ -1755,34 +1756,34 @@ func (v *view) paste() bool {
 	return true
 }
 
-// readPaste reads the clipboard for paste. The waits run a nested main
-// loop on Linux, which delivers the input that comes meanwhile to this
-// view before they return: that input waits in v.deferred, or the paste's
-// own key would overwrite the pending key of a key pressed after it, and
-// the text and release of that key would go lost.
-func (v *view) readPaste(t *Terminal) (held []transfer.Format, d transfer.Data) {
+// readClipboard reads the clipboard for paste, busy while it waits: the
+// waits run a nested main loop on Linux, which delivers the input that comes
+// meanwhile to the view, which defers it until the paste the read is for has
+// gone in -- else the release of the key that pastes would come with no
+// pending key to clear, and the text of a key pressed meanwhile would go for
+// the binding's.
+func (v *view) readClipboard(t *Terminal) ([]transfer.Format, transfer.Data) {
 	v.busy = true
 	// The read is over here; the input it queued waits for the paste.
 	defer func() { v.busy = false }()
-	held = v.c.Clipboard().Formats()
+	held := v.c.Clipboard().Formats()
 	if len(held) == 0 {
-		return
+		return held, transfer.Data{}
 	}
 	switch {
 	case t.opts.OnPaste != nil:
-		d = v.c.Clipboard().Data()
+		return held, v.c.Clipboard().Data()
 	case t.readsClipboard():
-		var formats []transfer.Format
+		formats := make([]transfer.Format, 0, len(held))
 		for _, f := range held {
 			if offerMIME(f) != "" {
 				formats = append(formats, f)
 			}
 		}
-		d = v.c.Clipboard().Data(formats...)
+		return held, v.c.Clipboard().Data(formats...)
 	default:
-		d = v.c.Clipboard().Data(transfer.Text)
+		return held, v.c.Clipboard().Data(transfer.Text)
 	}
-	return held, d
 }
 
 // duringRead queues fn while the view reads the clipboard, and reports
@@ -1796,14 +1797,21 @@ func (v *view) duringRead(fn func()) bool {
 	return true
 }
 
-// takeQueued takes the input that came while the clipboard was read, in
-// the order it came.
+// takeQueued takes the input that came while the clipboard was read, in the
+// order it came: going in, one may queue more, which the loop takes too. The
+// input itself asks for this as it returns, so only the outermost call takes
+// the queue.
 func (v *view) takeQueued() {
-	for len(v.deferred) > 0 {
-		next := v.deferred[0]
-		v.deferred = v.deferred[1:]
-		next()
+	if v.replaying {
+		return
 	}
+	v.replaying = true
+	defer func() { v.replaying = false }()
+	for i := 0; i < len(v.deferred); i++ {
+		v.deferred[i]()
+	}
+	clear(v.deferred)
+	v.deferred = v.deferred[:0]
 }
 
 // clearSelection lets go of the selection.
