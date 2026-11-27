@@ -147,15 +147,23 @@ type testClipboard struct {
 	data transfer.Data
 	// err is what writes fail with (FailClipboard).
 	err error
-	// reading runs as the text is read, as a system's clipboard can run
-	// the loop while it reads.
+	// reading runs as the clipboard is next read, as a system's clipboard
+	// can run the loop while it reads and deliver the input that comes
+	// meanwhile before the read returns.
 	reading func()
 }
 
-func (c *testClipboard) ReadText() string {
-	if c.reading != nil {
-		c.reading()
+// nestedRead runs what a test put in reading, once, as GTK's clipboard
+// waits do: they read in a nested event loop.
+func (c *testClipboard) nestedRead() {
+	if r := c.reading; r != nil {
+		c.reading = nil
+		r()
 	}
+}
+
+func (c *testClipboard) ReadText() string {
+	c.nestedRead()
 	return c.text
 }
 func (c *testClipboard) WriteText(s string) {
@@ -175,6 +183,7 @@ func (c *testClipboard) Formats() []transfer.Format {
 }
 
 func (c *testClipboard) ReadData(formats []transfer.Format) (transfer.Data, error) {
+	c.nestedRead()
 	if len(c.data.Formats()) == 0 {
 		if c.text == "" {
 			return transfer.Data{}, nil

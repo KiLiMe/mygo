@@ -67,6 +67,11 @@ func (t *Tester) ClipboardData() transfer.Data {
 // copying it.
 func (t *Tester) SetClipboardData(d transfer.Data) { t.h.clip.WriteData(d, false, nil) }
 
+// ReadClipboardDuring makes the next clipboard read run fn before it
+// answers, as GTK's waits do: they read in a nested event loop, which
+// delivers the input that comes meanwhile before they return.
+func (t *Tester) ReadClipboardDuring(fn func()) { t.h.clip.reading = fn }
+
 // OpenedURLs returns the URLs that links opened, in order.
 func (t *Tester) OpenedURLs() []string { return t.h.opened }
 

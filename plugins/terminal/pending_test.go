@@ -15,7 +15,7 @@ func TestBindingKeyWithoutRelease(t *testing.T) {
 	loadLib(t)
 	p := newPipe()
 	term := shell(t, Options{Conn: p})
-	tt := ui.NewTester(func(c *ui.Context) { View(c, term).Fill().AutoFocus() }, 480, 240)
+	tt := newTester(func() { show(term) }, 480, 240)
 	tt.Frame()
 	term.Feed([]byte("\x1b[?2004h"))
 	tt.SetClipboard("hello")

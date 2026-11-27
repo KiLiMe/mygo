@@ -1981,7 +1981,7 @@ func TestSetLinkKinds(t *testing.T) {
 	}
 	defer term.Close()
 	term.Feed([]byte("src/app.go:12\r\nhttps://x.org\r\n\x1b]8;;https://y.org\x1b\\link\x1b]8;;\x1b\\\r\nmailto:a@b.c\r\n"))
-	tt := ui.NewTester(func(c *ui.Context) { View(c, term).Fill().AutoFocus() }, 400, 200)
+	tt := newTester(func() { show(term) }, 400, 200)
 	tt.Frame()
 	const (
 		pathRow = 0
